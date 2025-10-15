@@ -1,333 +1,387 @@
-import os
 import asyncio
 import logging
+import os
+from pathlib import Path
 from typing import Optional
 
+import aiosqlite
 import discord
-from discord import app_commands
 from discord.ext import commands
 
-from fastapi import FastAPI, Depends, HTTPException, status, Form
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi import Depends, FastAPI, Form, HTTPException, Request, status
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from dotenv import load_dotenv
-import aiosqlite
-import uvicorn
+import secrets
 
-# ---------- env & logging ----------
-load_dotenv()
-TOKEN = os.getenv("DISCORD_TOKEN")
-ADMIN_USER = os.getenv("ADMIN_USERNAME", "admin")
-ADMIN_PASS = os.getenv("ADMIN_PASSWORD", "change-me")
-DEFAULT_CHANNEL_ID = int(os.getenv("DEFAULT_CHANNEL_ID", "0") or 0)
-TEST_GUILD_ID = int(os.getenv("TEST_GUILD_ID", "0") or 0)
-ENABLE_MESSAGE_CONTENT = os.getenv("ENABLE_MESSAGE_CONTENT", "false").lower() == "true"
+# -------------------- Logging --------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s: %(message)s",
+)
+log = logging.getLogger("app")
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(name)s: %(message)s")
-log = logging.getLogger("cloud-bot")
-# Append a rotating file handler without removing console logs
-from logging.handlers import RotatingFileHandler
-import os
+# -------------------- Env --------------------
+try:
+    from dotenv import load_dotenv  # type: ignore
+    load_dotenv()
+except Exception:
+    pass
 
-os.makedirs("logs", exist_ok=True)
-file_handler = RotatingFileHandler("logs/botlegendz.log", maxBytes=2_000_000, backupCount=5)
-file_handler.setLevel(logging.INFO)
-file_handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(name)s: %(message)s"))
-logging.getLogger().addHandler(file_handler)
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
+if not DISCORD_TOKEN:
+    log.warning("DISCORD_TOKEN is not set")
 
-DB_PATH = "state.db"
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "change-me")
+TEST_GUILD_ID = os.getenv("TEST_GUILD_ID")  # optional, for fast slash sync
 
-# ---------- feature flags (SQLite) ----------
-INIT_SQL = """
-CREATE TABLE IF NOT EXISTS flags (
-  key TEXT PRIMARY KEY,
-  value INTEGER NOT NULL
-);
-"""
-GET_FLAG_SQL = "SELECT value FROM flags WHERE key = ?"
-SET_FLAG_SQL = "INSERT INTO flags(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+DATA_DIR = Path(os.getenv("BOT_DATA_DIR", "./data")).resolve()
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+STATE_DB = os.getenv("STATE_DB_PATH", str(DATA_DIR / "state.db"))
 
-async def db_init():
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(INIT_SQL)
+# -------------------- Feature Flags (SQLite) --------------------
+async def _ensure_flags_table():
+    async with aiosqlite.connect(STATE_DB) as db:
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS flags (
+                key TEXT PRIMARY KEY,
+                value INTEGER NOT NULL
+            )
+            """
+        )
         await db.commit()
 
 async def set_flag(key: str, value: bool):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(SET_FLAG_SQL, (key, 1 if value else 0))
+    await _ensure_flags_table()
+    async with aiosqlite.connect(STATE_DB) as db:
+        await db.execute(
+            "INSERT INTO flags (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, 1 if value else 0),
+        )
         await db.commit()
+    logging.getLogger("flags").info("flag[%s] = %s", key, value)
 
-async def get_flag(key: str, default: bool = False) -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute(GET_FLAG_SQL, (key,)) as cur:
+async def get_flag(key: str, default: bool) -> bool:
+    await _ensure_flags_table()
+    async with aiosqlite.connect(STATE_DB) as db:
+        async with db.execute("SELECT value FROM flags WHERE key = ?", (key,)) as cur:
             row = await cur.fetchone()
-            return bool(row[0]) if row else default
+    return bool(row[0]) if row else default
 
-# ---------- Discord bot ----------
+# default announcer flag ON
+DEFAULT_VC_ANNOUNCER = True
+
+# -------------------- Discord Bot --------------------
 intents = discord.Intents.default()
-intents.guilds = True
+intents.message_content = os.getenv("ENABLE_MESSAGE_CONTENT", "false").lower() == "true"
 intents.members = True
-intents.message_content = ENABLE_MESSAGE_CONTENT
+intents.guilds = True
+intents.voice_states = True
 
 class MyBot(commands.Bot):
     def __init__(self):
-        # command_prefix is required but we’re using slash commands; keep a dummy
         super().__init__(command_prefix="!", intents=intents)
+        self.synced = False
+
     async def setup_hook(self):
-        await self.load_extension("cogs.basic")
-        await self.load_extension("cogs.moderation")
-        await self.load_extension("cogs.voice")
-        if TEST_GUILD_ID:
-            await self.tree.sync(guild=discord.Object(id=TEST_GUILD_ID))
-            log.info(f"Slash commands synced to TEST guild {TEST_GUILD_ID}")
+        # Load voice cog
+        try:
+            await self.load_extension("cogs.voice")
+            log.info("Loaded cog: cogs.voice")
+        except Exception as e:
+            log.exception("Failed to load cogs.voice: %r", e)
+            raise
+
+        # Log guilds for easy TEST_GUILD_ID copy
+        await asyncio.sleep(1)
+        if self.guilds:
+            log.info("Bot is in %d guild(s): %s",
+                     len(self.guilds),
+                     ", ".join(f"{g.name}({g.id})" for g in self.guilds))
         else:
-            await self.tree.sync()
-            log.info("Slash commands synced globally.")
+            log.warning("Bot is not in any guilds yet.")
+
+        # Slash command sync with safe fallback
+        try:
+            if TEST_GUILD_ID and TEST_GUILD_ID.isdigit():
+                target_id = int(TEST_GUILD_ID)
+                if any(g.id == target_id for g in self.guilds):
+                    guild_obj = discord.Object(id=target_id)
+                    self.tree.copy_global_to(guild=guild_obj)
+                    await self.tree.sync(guild=guild_obj)
+                    log.info("Slash commands synced to guild %s", TEST_GUILD_ID)
+                else:
+                    log.warning("TEST_GUILD_ID=%s not among bot guilds; doing global sync", TEST_GUILD_ID)
+                    await self.tree.sync()
+                    log.info("Global slash commands sync requested")
+            else:
+                await self.tree.sync()
+                log.info("Global slash commands sync requested")
+            self.synced = True
+        except discord.Forbidden as e:
+            log.error("Guild sync forbidden: %r", e)
+            try:
+                await self.tree.sync()
+                log.info("Global slash commands sync requested (fallback)")
+            except Exception as e2:
+                log.exception("Global sync also failed: %r", e2)
+        except Exception as e:
+            log.exception("Slash command sync failed: %r", e)
+
+    async def on_ready(self):
+        log.info("Logged in as %s (ID: %s)", self.user, getattr(self.user, "id", "?"))
+        log.info("Intents: message_content=%s, members=%s, voice_states=%s",
+                 intents.message_content, intents.members, intents.voice_states)
 
 bot = MyBot()
 
-@bot.event
-async def on_ready():
-    log.info(f"Logged in as {bot.user} (ID: {bot.user.id})")
-    try:
-        await bot.change_presence(activity=discord.Game(name="/ping"))
-    except:
-        pass
+# -------------------- FastAPI --------------------
+app = FastAPI(title="BotLegendz Admin (BasicAuth)")
 
-@bot.event
-async def on_message(message: discord.Message):
-    if message.author.bot:
-        return
-    if ENABLE_MESSAGE_CONTENT:
-        if await get_flag("greetings", True) and message.content.lower().strip() == "hello bot":
-            await message.channel.send(f"Hi {message.author.mention}! Try `/ping` ✨")
-# This does nothing unless you add legacy prefix commands, but it's safe:
-    await bot.process_commands(message)
+basic = HTTPBasic()
 
-# ---------- FastAPI admin ----------
-app = FastAPI(title="Discord Bot Admin")
-security = HTTPBasic()
-
-def require_admin(creds: HTTPBasicCredentials = Depends(security)):
-    correct = (creds.username == ADMIN_USER and creds.password == ADMIN_PASS)
-    if not correct:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized",
-                            headers={"WWW-Authenticate": "Basic"})
+def require_admin(credentials: HTTPBasicCredentials = Depends(basic)):
+    # Safe compare to avoid timing leaks
+    ok_user = secrets.compare_digest(credentials.username, ADMIN_USERNAME)
+    ok_pass = secrets.compare_digest(credentials.password, ADMIN_PASSWORD)
+    if not (ok_user and ok_pass):
+        # triggers browser login prompt
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Unauthorized",
+            headers={"WWW-Authenticate": "Basic"},
+        )
     return True
 
+# -------------------- Pages --------------------
 @app.get("/", response_class=HTMLResponse)
 async def index(_=Depends(require_admin)):
-    greetings_enabled = await get_flag("greetings", True)
-    body = f"""
-    <html>
-      <head><title>Discord Bot Admin</title></head>
-      <body style="font-family:system-ui;padding:24px;max-width:720px;margin:auto;">
-        <h1>Discord Bot Admin</h1>
-        <p>Status: {"online ✅" if bot.is_ready() else "starting… ⏳"}</p>
+    vc_announcer_enabled = await get_flag("vc_announcer", DEFAULT_VC_ANNOUNCER)
 
-        <h2>Send Message</h2>
-        <form method="post" action="/send">
-          <label>Channel ID</label><br/>
-          <input name="channel_id" value="{DEFAULT_CHANNEL_ID or ''}" style="width:100%;padding:8px" /><br/><br/>
-          <label>Message</label><br/>
-          <textarea name="text" rows="4" style="width:100%;padding:8px"></textarea><br/><br/>
-          <button type="submit">Send</button>
-        </form>
+    return HTMLResponse(
+        f"""
+<!doctype html>
+<html>
+<head><title>BotLegendz Admin</title></head>
+<body>
+  <h1>BotLegendz Admin</h1>
 
-        <h2>Feature Flags</h2>
-        <form method="post" action="/toggle">
-          <label>Greetings (hello bot reply)</label><br/>
-          <select name="greetings" style="padding:6px">
-            <option value="on" {"selected" if greetings_enabled else ""}>On</option>
-            <option value="off" {"selected" if not greetings_enabled else ""}>Off</option>
-          </select>
-          <button type="submit" style="margin-left:8px;">Save</button>
-        </form>
-        <h2>Voice Controls</h2>
-        <p style="margin-top:-6px;color:#555">Use your <b>Guild ID</b> and a <b>Voice Channel ID</b> you want the bot to join.</p>
-        <form method="post" action="/voice/join" style="margin-bottom:8px">
-          <input name="guild_id" placeholder="Guild ID" style="width:49%;padding:8px" />
-          <input name="voice_channel_id" placeholder="Voice Channel ID" style="width:49%;padding:8px" />
-          <button type="submit">Join Voice</button>
-        </form>
-        <form method="post" action="/voice/play" style="margin-bottom:8px">
-          <input name="guild_id" placeholder="Guild ID" style="width:49%;padding:8px" />
-          <input name="query" placeholder="YouTube URL or search" style="width:49%;padding:8px" />
-          <button type="submit">Play</button>
-        </form>
-        <form method="post" action="/voice/stop" style="display:inline-block;margin-right:8px">
-          <input name="guild_id" placeholder="Guild ID" style="width:260px;padding:8px" />
-          <button type="submit">Stop & Clear</button>
-        </form>
-        <form method="post" action="/voice/leave" style="display:inline-block">
-          <input name="guild_id" placeholder="Guild ID" style="width:260px;padding:8px" />
-          <button type="submit">Leave</button>
-        </form>
-        <form method="post" action="/voice/volume" style="margin-top:8px">
-          <input name="guild_id" placeholder="Guild ID" style="width:49%;padding:8px" />
-          <input name="percent" placeholder="Volume 0-200" style="width:49%;padding:8px" />
-          <button type="submit">Set Volume</button>
-        </form>
+  <h2>Health</h2>
+  <div><a href="/health" target="_blank">/health</a></div>
 
-        <h2>Health</h2>
-        <pre>/health</pre>
-      </body>
-    </html>
-    """
-    return HTMLResponse(content=body)
+  <h2>Send Message</h2>
+  <form method="post" action="/send">
+    <label>Channel ID</label><br/>
+    <input name="channel_id" /><br/>
+    <label>Message</label><br/>
+    <textarea name="message" rows="3" cols="60"></textarea><br/>
+    <button type="submit">Send</button>
+  </form>
 
-@app.post("/send", response_class=PlainTextResponse)
-async def send_message(channel_id: str = Form(...), text: str = Form(...), _=Depends(require_admin)):
-    if not bot.is_ready():
-        raise HTTPException(503, "Bot not ready")
-    try:
-        cid = int(channel_id)
-    except:
-        raise HTTPException(400, "Invalid channel id")
-    channel = bot.get_channel(cid)
-    if channel is None:
-        try:
-            channel = await bot.fetch_channel(cid)
-        except Exception as e:
-            raise HTTPException(404, f"Channel not found: {e}")
-    try:
-        await channel.send(text)
-        return "OK"
-    except Exception as e:
-        raise HTTPException(500, f"Send failed: {e}")
+  <h2>Voice Controls</h2>
+  <form method="post" action="/voice/join" style="margin-bottom:10px">
+    <label>Guild ID (optional)</label><br/><input name="guild_id" />
+    <label style="margin-left:10px">Voice Channel ID</label><input name="voice_channel_id" />
+    <button type="submit" style="margin-left:10px">Join</button>
+  </form>
 
-@app.post("/toggle", response_class=PlainTextResponse)
-async def toggle(greetings: str = Form("on"), _=Depends(require_admin)):
-    await set_flag("greetings", greetings == "on")
-    return "Saved"
-# -------- Voice admin endpoints --------
-@app.post("/voice/join", response_class=PlainTextResponse)
-async def voice_join(guild_id: str = Form(...), voice_channel_id: str = Form(...), _=Depends(require_admin)):
-    if not bot.is_ready():
-        raise HTTPException(503, "Bot not ready")
-    try:
-        gid = int(guild_id); cid = int(voice_channel_id)
-    except:
-        raise HTTPException(400, "IDs must be integers")
-    guild = bot.get_guild(gid)
-    if not guild:
-        raise HTTPException(404, "Guild not found (bot must share it)")
-    channel = guild.get_channel(cid)
-    if not isinstance(channel, discord.VoiceChannel):
-        raise HTTPException(404, "Voice channel not found")
-    try:
-        vc = guild.voice_client
-        if vc and vc.channel != channel:
-            await vc.move_to(channel)
-        elif not vc:
-            await channel.connect()
-        return "Joined"
-    except Exception as e:
-        raise HTTPException(500, f"Join failed: {e}")
+  <form method="post" action="/voice/play" style="margin-bottom:10px">
+    <label>Query / URL</label><br/><input name="query" size="60" />
+    <button type="submit" style="margin-left:10px">Play</button>
+  </form>
 
-@app.post("/voice/play", response_class=PlainTextResponse)
-async def voice_play(guild_id: str = Form(...), query: str = Form(...), _=Depends(require_admin)):
-    if not bot.is_ready():
-        raise HTTPException(503, "Bot not ready")
-    try:
-        gid = int(guild_id)
-    except:
-        raise HTTPException(400, "IDs must be integers")
-    guild = bot.get_guild(gid)
-    if not guild:
-        raise HTTPException(404, "Guild not found (bot must share it)")
+  <form method="post" action="/voice/stop" style="display:inline">
+    <button>Stop & Clear</button>
+  </form>
+  <form method="post" action="/voice/leave" style="display:inline; margin-left:8px">
+    <button>Leave</button>
+  </form>
+  <form method="post" action="/voice/volume" style="display:inline; margin-left:8px">
+    <label>Volume (0-200)</label>
+    <input name="percent" value="100" size="4"/>
+    <button>Set</button>
+  </form>
 
-    # Load the Voice cog and enqueue via its API
-    cog = bot.get_cog("Voice")
-    if not cog:
-        raise HTTPException(500, "Voice cog not loaded")
-    # We fake an Interaction-less queue by doing minimal duplication:
-    # Use yt_dlp directly and push into GuildPlayer queue
-    import yt_dlp
-    ydl_opts = {"format": "bestaudio/best", "quiet": True, "noplaylist": True, "default_search": "auto", "source_address": "0.0.0.0"}
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(query, download=False)
-        if "entries" in info: info = info["entries"][0]
-        stream_url = info["url"]; title = info.get("title", "Unknown Title")
-    gp = cog.get_player(guild)  # type: ignore
-    await gp.queue.put({"url": stream_url, "title": title})
-    gp.ensure_worker(bot)
-    return f"Queued: {title}"
+  <h2>Voice Join Announcer</h2>
+  <form method="post" action="/toggle-announcer">
+    <label>Announce member names on join</label><br/>
+    <select name="vc_announcer" style="padding:6px">
+      <option value="on" {'selected' if vc_announcer_enabled else ''}>On</option>
+      <option value="off" {'selected' if not vc_announcer_enabled else ''}>Off</option>
+    </select>
+    <button type="submit" style="margin-left:8px;">Save</button>
+  </form>
 
-@app.post("/voice/stop", response_class=PlainTextResponse)
-async def voice_stop(guild_id: str = Form(...), _=Depends(require_admin)):
-    try:
-        gid = int(guild_id)
-    except:
-        raise HTTPException(400, "IDs must be integers")
-    guild = bot.get_guild(gid)
-    if not guild:
-        raise HTTPException(404, "Guild not found")
-    cog = bot.get_cog("Voice")
-    if not cog:
-        raise HTTPException(500, "Voice cog not loaded")
-    gp = cog.get_player(guild)  # type: ignore
-    gp.clear()
-    vc = guild.voice_client  # type: ignore
-    if vc and vc.is_playing():
-        vc.stop()
-    return "Stopped & cleared"
+  <p style="margin-top:20px;color:#666">Tip: Use slash commands: /join, /play, /skip, /stop, /pause, /resume, /volume, /queue, /now, /vcannounce</p>
+</body>
+</html>
+        """
+    )
 
-@app.post("/voice/leave", response_class=PlainTextResponse)
-async def voice_leave(guild_id: str = Form(...), _=Depends(require_admin)):
-    try:
-        gid = int(guild_id)
-    except:
-        raise HTTPException(400, "IDs must be integers")
-    guild = bot.get_guild(gid)
-    if not guild:
-        raise HTTPException(404, "Guild not found")
-    vc = guild.voice_client  # type: ignore
-    if vc:
-        await vc.disconnect(force=True)
-        return "Left voice"
-    return "Not connected"
-
-@app.post("/voice/volume", response_class=PlainTextResponse)
-async def voice_volume(guild_id: str = Form(...), percent: str = Form(...), _=Depends(require_admin)):
-    try:
-        gid = int(guild_id); p = int(percent)
-    except:
-        raise HTTPException(400, "IDs/percent must be integers")
-    if p < 0 or p > 200:
-        raise HTTPException(400, "Volume must be 0–200")
-    guild = bot.get_guild(gid)
-    if not guild:
-        raise HTTPException(404, "Guild not found")
-    cog = bot.get_cog("Voice")
-    if not cog:
-        raise HTTPException(500, "Voice cog not loaded")
-    gp = cog.get_player(guild)  # type: ignore
-    gp.volume = p / 100.0
-    vc = guild.voice_client  # type: ignore
-    if vc and vc.source and isinstance(vc.source, discord.PCMVolumeTransformer):
-        vc.source.volume = gp.volume
-    return f"Volume set to {p}%"
-
+# -------------------- API --------------------
 @app.get("/health", response_class=PlainTextResponse)
 async def health():
     return "ok"
 
-# ---------- lifecycle ----------
+@app.post("/toggle-announcer", response_class=PlainTextResponse)
+async def toggle_announcer(vc_announcer: str = Form(...), _=Depends(require_admin)):
+    enabled = vc_announcer.strip().lower() == "on"
+    await set_flag("vc_announcer", enabled)
+    logging.getLogger("voice").info("VC announcer set to %s via admin", enabled)
+    return f"vc_announcer: {'on' if enabled else 'off'}"
+
+@app.post("/send", response_class=PlainTextResponse)
+async def send_message(
+    channel_id: str = Form(...),
+    message: str = Form(...),
+    _=Depends(require_admin),
+):
+    if not channel_id.isdigit():
+        raise HTTPException(status_code=400, detail="channel_id must be numeric")
+
+    channel = bot.get_channel(int(channel_id))
+    if channel is None or not isinstance(channel, (discord.TextChannel, discord.Thread, )):
+        raise HTTPException(status_code=404, detail="Text channel not found (or bot lacks access)")
+
+    try:
+        await channel.send(message)
+    except discord.Forbidden:
+        raise HTTPException(status_code=403, detail="Bot lacks permission to send here")
+    except Exception as e:
+        log.exception("Send failed: %r", e)
+        raise HTTPException(status_code=500, detail=str(e))
+
+    return "sent"
+
+def _require_connected_guild() -> discord.Guild:
+    for g in bot.guilds:
+        return g
+    raise HTTPException(status_code=400, detail="Bot is not in any guilds yet")
+
+@app.post("/voice/join", response_class=PlainTextResponse)
+async def voice_join(
+    guild_id: Optional[str] = Form(None),
+    voice_channel_id: str = Form(...),
+    _=Depends(require_admin),
+):
+    guild: Optional[discord.Guild]
+    if guild_id and guild_id.isdigit():
+        guild = bot.get_guild(int(guild_id))
+    else:
+        guild = _require_connected_guild()
+
+    if guild is None:
+        raise HTTPException(status_code=404, detail="Guild not found")
+
+    chan = guild.get_channel(int(voice_channel_id)) if voice_channel_id.isdigit() else None
+    if chan is None or not isinstance(chan, discord.VoiceChannel):
+        raise HTTPException(status_code=404, detail="Voice channel not found")
+
+    vc = guild.voice_client
+    try:
+        if vc and vc.channel != chan:
+            await vc.move_to(chan)
+        elif not vc:
+            await chan.connect()
+    except Exception as e:
+        log.exception("Join failed: %r", e)
+        raise HTTPException(status_code=500, detail=str(e))
+    return "joined"
+
+@app.post("/voice/play", response_class=PlainTextResponse)
+async def voice_play(query: str = Form(...), _=Depends(require_admin)):
+    # reuse extraction from the cog
+    from cogs.voice import extract_stream  # type: ignore
+
+    vc = None
+    guild = None
+    for g in bot.guilds:
+        if g.voice_client:
+            vc = g.voice_client
+            guild = g
+            break
+    if not vc or not guild:
+        raise HTTPException(status_code=400, detail="Bot is not connected to a voice channel")
+
+    voice_cog = bot.get_cog("Voice")
+    if voice_cog is None:
+        raise HTTPException(status_code=500, detail="Voice cog not loaded")
+    gp = voice_cog.get_player(guild)  # type: ignore
+
+    try:
+        url, title, headers = extract_stream(query)
+        track = {"url": url, "title": title, "query": query, "requested_by": "AdminPanel", "headers": headers}
+        await gp.queue.put(track)
+        gp.ensure_worker(bot)
+    except Exception as e:
+        log.exception("Admin play failed: %r", e)
+        raise HTTPException(status_code=500, detail=str(e))
+
+    return f"queued: {title}"
+
+@app.post("/voice/stop", response_class=PlainTextResponse)
+async def voice_stop(_=Depends(require_admin)):
+    voice_cog = bot.get_cog("Voice")
+    if voice_cog is None:
+        return "no voice cog"
+    for g in bot.guilds:
+        gp = voice_cog.get_player(g)  # type: ignore
+        try:
+            while True:
+                gp.queue.get_nowait(); gp.queue.task_done()
+        except asyncio.QueueEmpty:
+            pass
+        if g.voice_client and g.voice_client.is_playing():
+            g.voice_client.stop()
+    return "stopped"
+
+@app.post("/voice/leave", response_class=PlainTextResponse)
+async def voice_leave(_=Depends(require_admin)):
+    for g in bot.guilds:
+        if g.voice_client:
+            await g.voice_client.disconnect(force=True)
+    return "left"
+
+@app.post("/voice/volume", response_class=PlainTextResponse)
+async def voice_volume(percent: str = Form(...), _=Depends(require_admin)):
+    try:
+        p = int(percent)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="percent must be integer 0-200")
+    if p < 0 or p > 200:
+        raise HTTPException(status_code=400, detail="percent must be 0-200")
+
+    voice_cog = bot.get_cog("Voice")
+    if voice_cog is None:
+        return "no voice cog"
+    for g in bot.guilds:
+        gp = voice_cog.get_player(g)  # type: ignore
+        gp.volume = p / 100.0
+        vc = g.voice_client
+        if vc and vc.source and isinstance(vc.source, discord.PCMVolumeTransformer):
+            vc.source.volume = gp.volume
+    return f"volume: {p}%"
+
+# -------------------- Lifespan --------------------
 @app.on_event("startup")
-async def startup():
-    if not TOKEN:
-        raise RuntimeError("DISCORD_TOKEN missing")
-    await db_init()
-    loop = asyncio.get_event_loop()
-    loop.create_task(bot.start(TOKEN))
+async def on_startup():
+    log.info("Starting Discord bot")
+    app.state.bot_task = asyncio.create_task(bot.start(DISCORD_TOKEN))
 
 @app.on_event("shutdown")
-async def shutdown():
+async def on_shutdown():
+    log.info("Shutting down Discord bot")
     try:
         await bot.close()
     except Exception:
         pass
+    task = getattr(app.state, "bot_task", None)
+    if task:
+        task.cancel()
 
+# -------------------- Dev entry --------------------
 if __name__ == "__main__":
+    import uvicorn
     uvicorn.run("app:app", host="0.0.0.0", port=int(os.getenv("PORT", "8000")), reload=True)
